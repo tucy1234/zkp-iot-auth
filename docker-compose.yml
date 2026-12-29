@@ -1,0 +1,35 @@
+# Simulation: a weak device and a gateway in separate containers.
+# Start:  docker compose up --build    (stop with Ctrl+C when the device is done)
+# Remove: docker compose down -v       (needed before the next start)
+
+services:
+  setup: # runs once: ceremony and keys
+    build: .
+    image: zkpauth
+    command: ["/bin/setup", "-device", "/device", "-gateway", "/gateway", "-transcript", "/ceremony"]
+    volumes: ["device:/device", "gateway:/gateway", "ceremony:/ceremony"]
+
+  enroll: # runs once: the device draws its secret and registers c
+    image: zkpauth
+    command: ["/bin/device", "enroll", "-data", "/device", "-registry", "/gateway/registry"]
+    volumes: ["device:/device", "gateway:/gateway"]
+    depends_on: { setup: { condition: service_completed_successfully } }
+
+  gateway: # sees only its own folder, never the secret
+    image: zkpauth
+    command: ["/bin/gateway", "-data", "/gateway", "-listen", ":8080"]
+    volumes: ["gateway:/gateway:ro"]
+    depends_on: { enroll: { condition: service_completed_successfully } }
+
+  device: # the limits imitate a small IoT board
+    image: zkpauth
+    command: ["/bin/device", "auth", "-data", "/device", "-gateway", "http://gateway:8080", "-count", "5", "-replay"]
+    volumes: ["device:/device:ro"]
+    environment: { GOMAXPROCS: "1" } # one thread
+    cpus: 0.5
+    mem_limit: 256m
+    memswap_limit: 256m
+    restart: on-failure:5 # the gateway may need a moment to start
+    depends_on: { gateway: { condition: service_started } }
+
+volumes: { device: {}, gateway: {}, ceremony: {} }

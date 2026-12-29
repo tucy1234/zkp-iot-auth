@@ -1,0 +1,6 @@
+# keys, secrets and ceremony files made by cmd/setup and cmd/device
+/data/
+# measurement and test output
+/results/
+*.zip
+*.exe
