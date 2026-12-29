@@ -1,4 +1,4 @@
-// Command setup runs the Groth16 ceremony and writes the two keys.
+// Command setup runs the ceremony of a proof system and writes the two keys.
 package main
 
 import (
@@ -11,18 +11,28 @@ import (
 
 	"github.com/consensys/gnark/logger"
 
-	"zkpauth/groth16"
+	"zkpauth/systems"
 )
 
 func main() {
 	log.SetFlags(0)
 	logger.Disable()
+	system := flag.String("system", systems.Default, systems.Usage)
 	m := flag.Int("m", 1, "length of the hash chain (1 = normal statement)")
-	participants := flag.Int("participants", 2, "participants in each phase of the ceremony")
-	device := flag.String("device", "data/device", "folder of the device (proving key)")
-	gateway := flag.String("gateway", "data/gateway", "folder of the gateway (verifying key)")
-	transcript := flag.String("transcript", "data/ceremony", "folder for the record of the ceremony")
+	participants := flag.Int("participants", 2, "participants in the ceremony")
+	device := flag.String("device", "", "folder of the device (proving key) (default data/device or data/plonk/device)")
+	gateway := flag.String("gateway", "", "folder of the gateway (verifying key) (default data/gateway or data/plonk/gateway)")
+	transcript := flag.String("transcript", "", "folder for the record of the ceremony (default data/ceremony or data/plonk/ceremony)")
 	flag.Parse()
+	check(systems.Check(*system))
+	for name, folder := range map[string]*string{"device": device, "gateway": gateway, "ceremony": transcript} {
+		if *folder == "" {
+			*folder = systems.Folder(*system, name)
+		}
+	}
+	if *participants < 1 {
+		log.Fatal("the ceremony needs at least one participant")
+	}
 
 	check(os.MkdirAll(*transcript, 0o755))
 	save := func(name string, data io.WriterTo) error {
@@ -34,17 +44,17 @@ func main() {
 		_, err = data.WriteTo(f)
 		return err
 	}
-	prover, verifier, report, err := groth16.Setup(*m, *participants, save)
+	keys, err := systems.Setup(*system, *m, *participants, save)
 	check(err)
-	check(prover.Save(*device))
-	check(verifier.Save(*gateway))
+	check(keys.Save(*device, *gateway))
 
-	b, err := json.MarshalIndent(report, "", "  ")
+	b, err := json.MarshalIndent(keys.Report, "", "  ")
 	check(err)
 	check(os.WriteFile(filepath.Join(*transcript, "report.json"), b, 0o644))
-	log.Printf("ceremony finished: %d participants, %d constraints", report.Participants, report.Constraints)
-	log.Printf("phase 1 (general):      %v", report.Phase1)
-	log.Printf("phase 2 (this circuit): %v", report.Phase2)
+	log.Printf("%s setup finished: %d participants, %d constraints", *system, *participants, keys.Constraints)
+	for _, p := range keys.Phases {
+		log.Printf("%-23s %v", p.Name+":", p.Time)
+	}
 	log.Printf("proving key in %s, verifying key in %s", *device, *gateway)
 }
 

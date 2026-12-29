@@ -15,8 +15,8 @@ import (
 
 	"github.com/consensys/gnark/logger"
 
-	"zkpauth/groth16"
 	"zkpauth/session"
+	"zkpauth/systems"
 )
 
 func main() {
@@ -27,29 +27,39 @@ func main() {
 	}
 	flags := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	id := flags.String("id", "sensor-1", "name of the device")
-	data := flags.String("data", "data/device", "folder with the proving key and the secret")
+	system := flags.String("system", systems.Default, systems.Usage)
+	data := flags.String("data", "", "folder with the proving key and the secret (default data/device or data/plonk/device)")
 
 	switch os.Args[1] {
 	case "enroll":
-		registry := flags.String("registry", "data/gateway/registry", "folder that receives id and c")
+		registry := flags.String("registry", "", "folder that receives id and c (default: registry in the gateway folder)")
 		check(flags.Parse(os.Args[2:]))
-		enroll(*id, *data, *registry)
+		setDefault(data, systems.Folder(*system, "device"))
+		setDefault(registry, filepath.Join(systems.Folder(*system, "gateway"), "registry"))
+		enroll(*system, *id, *data, *registry)
 	case "auth":
 		url := flags.String("gateway", "http://127.0.0.1:8080", "address of the gateway")
 		count := flags.Int("count", 3, "number of sessions")
 		replay := flags.Bool("replay", false, "send every answer twice, as an attacker would")
 		check(flags.Parse(os.Args[2:]))
-		authenticate(*id, *data, *url, *count, *replay)
+		setDefault(data, systems.Folder(*system, "device"))
+		authenticate(*system, *id, *data, *url, *count, *replay)
 	default:
 		log.Fatalf("unknown command %q", os.Args[1])
 	}
 }
 
-func enroll(id, data, registry string) {
+func setDefault(value *string, to string) {
+	if *value == "" {
+		*value = to
+	}
+}
+
+func enroll(system, id, data, registry string) {
 	if !regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString(id) {
 		log.Fatal("the id may contain only letters, digits, - and _")
 	}
-	prover, err := groth16.LoadProver(data)
+	prover, err := systems.LoadProver(system, data)
 	check(err)
 	d, err := session.NewDevice(id, prover)
 	check(err)
@@ -69,8 +79,8 @@ func enroll(id, data, registry string) {
 	log.Printf("device %q enrolled, c = %x...", id, d.C[:4])
 }
 
-func authenticate(id, data, url string, count int, replay bool) {
-	prover, err := groth16.LoadProver(data)
+func authenticate(system, id, data, url string, count int, replay bool) {
+	prover, err := systems.LoadProver(system, data)
 	check(err)
 	secret, err := os.ReadFile(filepath.Join(data, id+".secret"))
 	check(err)

@@ -1,29 +1,32 @@
 # Simulation: a weak device and a gateway in separate containers.
 # Start:  docker compose up --build    (stop with Ctrl+C when the device is done)
 # Remove: docker compose down -v       (needed before the next start)
+#
+# This uses Groth16. For PLONK, only the start command is different:
+#         docker compose --env-file plonk.env up --build
 
 services:
   setup: # runs once: ceremony and keys
     build: .
     image: zkpauth
-    command: ["/bin/setup", "-device", "/device", "-gateway", "/gateway", "-transcript", "/ceremony"]
+    command: ["/bin/setup", "-system", "${ZKP_SYSTEM:-groth16}", "-device", "/device", "-gateway", "/gateway", "-transcript", "/ceremony"]
     volumes: ["device:/device", "gateway:/gateway", "ceremony:/ceremony"]
 
   enroll: # runs once: the device draws its secret and registers c
     image: zkpauth
-    command: ["/bin/device", "enroll", "-data", "/device", "-registry", "/gateway/registry"]
+    command: ["/bin/device", "enroll", "-system", "${ZKP_SYSTEM:-groth16}", "-data", "/device", "-registry", "/gateway/registry"]
     volumes: ["device:/device", "gateway:/gateway"]
     depends_on: { setup: { condition: service_completed_successfully } }
 
   gateway: # sees only its own folder, never the secret
     image: zkpauth
-    command: ["/bin/gateway", "-data", "/gateway", "-listen", ":8080"]
+    command: ["/bin/gateway", "-system", "${ZKP_SYSTEM:-groth16}", "-data", "/gateway", "-listen", ":8080"]
     volumes: ["gateway:/gateway:ro"]
     depends_on: { enroll: { condition: service_completed_successfully } }
 
   device: # the limits imitate a small IoT board
     image: zkpauth
-    command: ["/bin/device", "auth", "-data", "/device", "-gateway", "http://gateway:8080", "-count", "5", "-replay"]
+    command: ["/bin/device", "auth", "-system", "${ZKP_SYSTEM:-groth16}", "-data", "/device", "-gateway", "http://gateway:8080", "-count", "5", "-replay"]
     volumes: ["device:/device:ro"]
     environment: { GOMAXPROCS: "1" } # one thread
     cpus: 0.5

@@ -20,13 +20,12 @@ import (
 	curve "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
-	gnark "github.com/consensys/gnark/backend/groth16"
 	"github.com/consensys/gnark/logger"
 
-	"zkpauth/attack"
-	"zkpauth/groth16"
+	"zkpauth/plonk"
 	ps "zkpauth/proofsystem"
 	"zkpauth/session"
+	"zkpauth/systems"
 )
 
 // record is one line of the result file.
@@ -48,14 +47,17 @@ const (
 	reject = "reject"
 )
 
+// lifetime of a nonce in the tests. It is long, because one honest answer waits
+// until all attacks are finished.
+const lifetime = 24 * time.Hour
+
 // bench holds everything the tests share.
 type bench struct {
-	prover   *groth16.Prover
-	verifier *groth16.Verifier
-	seed     uint64
-	rng      *mrand.Rand
-	out      *json.Encoder
-	summary  []*row
+	*target
+	seed    uint64
+	rng     *mrand.Rand
+	out     *json.Encoder
+	summary []*row
 }
 
 type row struct {
@@ -70,7 +72,7 @@ func (b *bench) run(test, variant, expected string, allowed []string, trials int
 	r := &row{test: test, variant: variant, expected: expected, allowed: allowed, components: map[string]int{}}
 	b.summary = append(b.summary, r)
 	for i := range trials {
-		rec := record{System: groth16.Name, Test: test, Variant: variant, Trial: i, Seed: b.seed, Expected: expected}
+		rec := record{System: b.system, Test: test, Variant: variant, Trial: i, Seed: b.seed, Expected: expected}
 		err, clean := protect(f)
 		var broken *brokenTest
 		if errors.As(err, &broken) {
@@ -122,30 +124,36 @@ func must[T any](v T, err error) T {
 func main() {
 	log.SetFlags(0)
 	logger.Disable()
+	system := flag.String("system", systems.Default, systems.Usage)
 	trials := flag.Int("trials", 1000, "trials for the tests with random changes")
 	seed := flag.Uint64("seed", 1, "seed for the random changes")
 	out := flag.String("out", "results/security", "folder for the records")
 	library := flag.Bool("library-parser", false, "only show what gnark's own parser does with a false length field (it may crash)")
 	flag.Parse()
+	check(systems.Check(*system))
+	var t *target
+	if *system == plonk.Name {
+		t = plonkTarget()
+	} else {
+		t = groth16Target()
+	}
 	if *library {
-		libraryParser()
+		libraryParser(t)
 		return
 	}
 
 	check(os.MkdirAll(*out, 0o755))
-	f, err := os.Create(filepath.Join(*out, "groth16.jsonl"))
+	f, err := os.Create(filepath.Join(*out, *system+".jsonl"))
 	check(err)
 	defer f.Close()
 
-	p, v, err := groth16.QuickSetup(1)
-	check(err)
-	b := &bench{prover: p, verifier: v, seed: *seed, rng: mrand.New(mrand.NewPCG(*seed, 0)), out: json.NewEncoder(f)}
+	b := &bench{target: t, seed: *seed, rng: mrand.New(mrand.NewPCG(*seed, 0)), out: json.NewEncoder(f)}
 	b.all(*trials)
 
 	failed := false
-	fmt.Printf("%-4s %-46s %-8s %-11s %s\n", "test", "variant", "expected", "passed", "decided by")
+	fmt.Printf("%-4s %-48s %-8s %-11s %s\n", "test", "variant", "expected", "passed", "decided by")
 	for _, r := range b.summary {
-		fmt.Printf("%-4s %-46s %-8s %4d/%-6d %v\n", r.test, r.variant, r.expected, r.passed, r.trials, r.components)
+		fmt.Printf("%-4s %-48s %-8s %4d/%-6d %v\n", r.test, r.variant, r.expected, r.passed, r.trials, r.components)
 		failed = failed || r.passed != r.trials
 	}
 	if failed {
@@ -156,15 +164,15 @@ func main() {
 // libraryParser gives a proof with a false length field to gnark directly,
 // without the length check of this project. The field claims 2^32-1 extra
 // points, and the library reserves memory for them before it reads any.
-func libraryParser() {
-	p, v, err := groth16.QuickSetup(1)
-	check(err)
-	b := &bench{prover: p, verifier: v}
+func libraryParser(t *target) {
+	b := &bench{target: t}
 	_, _, r := b.fresh()
-	bad := patch(r.Proof, 192, []byte{255, 255, 255, 255})
-	fmt.Println("this project:", ps.Component(ps.Check(v, ps.Statement{T: r.T}, bad)), "rejects it")
-	_, err = gnark.NewProof(curve.ID).ReadFrom(bytes.NewReader(bad))
-	fmt.Println("gnark alone:", err)
+	for i, offset := range t.lengths {
+		bad := patch(r.Proof, offset, []byte{255, 255, 255, 255})
+		fmt.Printf("length field %d\n", i+1)
+		fmt.Println("  this project:", ps.Component(ps.Check(t.verifier, ps.Statement{T: r.T}, bad)), "rejects it")
+		fmt.Println("  gnark alone:", t.library(bad))
+	}
 }
 
 func (b *bench) device(g *session.Gateway, id string) *session.Device {
@@ -177,7 +185,7 @@ func (b *bench) device(g *session.Gateway, id string) *session.Device {
 
 // fresh returns a gateway, a device, and an honest answer that was not sent yet.
 func (b *bench) fresh() (*session.Gateway, *session.Device, session.Response) {
-	g := session.NewGateway(b.verifier, time.Minute)
+	g := session.NewGateway(b.verifier, lifetime)
 	d := b.device(g, "a")
 	return g, d, must(d.Answer(must(g.NewChallenge("a"))))
 }
@@ -190,7 +198,7 @@ func (b *bench) all(n int) {
 	// One honest session that the proof tests reuse. It is never consumed,
 	// because all changed answers must be rejected.
 	g, d, good := b.fresh()
-	proof := must(b.verifier.Parse(good.T, good.Proof)).(gnark.Proof)
+	proof := must(b.verifier.Parse(good.T, good.Proof))
 	send := func(t, proof []byte) error {
 		r := good
 		r.T, r.Proof = t, proof
@@ -211,17 +219,14 @@ func (b *bench) all(n int) {
 	})
 	b.run("T2", "b: wrong secret, prover without check", reject, verifier, few, func() error {
 		ch := must(g.NewChallenge("a"))
-		k := must(b.prover.NewSecret())
-		s, w := must2(b.prover.Witness(k, must(b.prover.Commit(k)), ch.Nonce))
-		victim := element(d.C)
-		forged := must(attack.ProveWithoutCheck(b.prover, w, &victim, nil))
-		return g.Handle(session.Response{ID: "a", Session: ch.Session, T: s.T, Proof: must(groth16.Encode(forged))})
+		t, forged := b.forge(must(b.prover.NewSecret()), d.C, ch.Nonce)
+		return g.Handle(session.Response{ID: "a", Session: ch.Session, T: t, Proof: forged})
 	})
 
 	// T3: modified proof
-	for i, name := range []string{"A", "B", "C"} {
-		b.run("T3", "a: point "+name+" replaced", reject, verifier, few, func() error {
-			return send(good.T, must(groth16.Encode(must(attack.ReplacePoint(proof, i)))))
+	for i, name := range b.parts {
+		b.run("T3", "a: "+name+" replaced", reject, verifier, few, func() error {
+			return send(good.T, b.replace(proof, i))
 		})
 	}
 	b.run("T3", "b: one random bit changed", reject, []string{"parser", "verifier"}, n, func() error {
@@ -232,17 +237,19 @@ func (b *bench) all(n int) {
 	statement := func(r session.Response, d *session.Device, ch session.Challenge) ps.Statement {
 		return ps.Statement{C: d.C, N: ch.Nonce, T: r.T}
 	}
-	b.run("T3", "c: re-randomized proof (not a forgery)", accept, nil, few, func() error {
-		g := session.NewGateway(b.verifier, time.Minute)
-		d := b.device(g, "a")
-		r := must(d.Answer(must(g.NewChallenge("a"))))
-		other := must(groth16.Encode(must(attack.Rerandomize(must(b.verifier.Parse(r.T, r.Proof)).(gnark.Proof)))))
-		if bytes.Equal(other, r.Proof) {
-			panic(&brokenTest{errors.New("the proof did not change")})
-		}
-		r.Proof = other
-		return g.Handle(r)
-	})
+	if b.rerandomize != nil {
+		b.run("T3", "c: re-randomized proof (not a forgery)", accept, nil, few, func() error {
+			g := session.NewGateway(b.verifier, lifetime)
+			d := b.device(g, "a")
+			r := must(d.Answer(must(g.NewChallenge("a"))))
+			other := b.rerandomize(must(b.verifier.Parse(r.T, r.Proof)))
+			if bytes.Equal(other, r.Proof) {
+				panic(&brokenTest{errors.New("the proof did not change")})
+			}
+			r.Proof = other
+			return g.Handle(r)
+		})
+	}
 
 	// T4: modified public input
 	b.run("T4", "a: t changed in the answer", reject, verifier, few, func() error {
@@ -261,12 +268,22 @@ func (b *bench) all(n int) {
 	b.run("T4", "b: t changed at the verifier", reject, verifier, few, func() error {
 		return ps.Check(b.verifier, ps.Statement{C: st.C, N: st.N, T: random()}, r.Proof)
 	})
-	b.run("T4", "control: unused nonce, other n (weak circuit)", accept, nil, 1, func() error {
-		same, other, err := attack.WeakProof()
+	// The nonce is missing in the equations here. Groth16 then accepts the proof
+	// for every nonce. PLONK does not, because its challenges and its check of
+	// the public values always contain all of them.
+	expected, by := reject, verifier
+	if b.weakAccept {
+		expected, by = accept, nil
+	}
+	b.run("T4", "control: unused nonce, other n (weak circuit)", expected, by, 1, func() error {
+		same, other, err := b.weak()
 		if err != nil || same != nil {
-			panic(&brokenTest{errors.Join(err, same)})
+			panic(&brokenTest{errors.Join(err, same, errors.New("weak circuit"))})
 		}
-		return other
+		if other != nil {
+			return fmt.Errorf("%w: %v", ps.ErrVerify, other)
+		}
+		return nil
 	})
 
 	// T5: replay
@@ -316,7 +333,7 @@ func (b *bench) all(n int) {
 	})
 	b.run("T6", "b: expired nonce", reject, sess, few, func() error {
 		g, _, r := b.fresh()
-		g.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+		g.Now = func() time.Time { return time.Now().Add(2 * lifetime) }
 		return g.Handle(r)
 	})
 	other := b.device(g, "b")
@@ -338,32 +355,36 @@ func (b *bench) all(n int) {
 		return send(good.T, append(bytes.Clone(good.Proof), b.bytes(1+b.rng.IntN(4096))...))
 	})
 	b.run("T7", "random bytes", reject, parser, n, func() error {
-		return send(good.T, b.bytes(groth16.ProofSize))
+		return send(good.T, b.bytes(b.proofSize))
 	})
-	b.run("T7", "false length field", reject, parser, 1, func() error {
-		return send(good.T, patch(good.Proof, 192, []byte{255, 255, 255, 255}))
-	})
-	b.run("T7", "t not reduced (t + field size)", reject, parser, 1, func() error {
-		x := new(big.Int).SetBytes(good.T)
-		x.Add(x, fr.Modulus())
-		if x.BitLen() > 256 { // cannot happen: 2r < 2^256
-			panic(&brokenTest{errors.New("t + r does not fit")})
+	for i, offset := range b.lengths {
+		name := "false length field"
+		if i > 0 {
+			name = "false second length field"
 		}
-		return send(x.FillBytes(make([]byte, 32)), good.Proof)
+		b.run("T7", name, reject, parser, 1, func() error {
+			return send(good.T, patch(good.Proof, offset, []byte{255, 255, 255, 255}))
+		})
+	}
+	b.run("T7", "t not reduced (t + field size)", reject, parser, 1, func() error {
+		return send(plusFieldSize(good.T), good.Proof)
 	})
 	b.run("T7", "coordinate not reduced", reject, parser, 1, func() error {
 		x := fp.Modulus().FillBytes(make([]byte, 48)) // stands for 0
 		x[0] |= 0x80
 		return send(good.T, patch(good.Proof, 0, x))
 	})
-	for _, c := range []struct {
-		name         string
-		offset, size int
-	}{{"A", 0, 48}, {"B", 48, 96}, {"C", 144, 48}} {
-		b.run("T7", "point "+c.name+" not on the curve", reject, parser, few, func() error {
+	for _, c := range b.numbers {
+		b.run("T7", c.name+" not reduced", reject, parser, 1, func() error {
+			x := plusFieldSize(good.Proof[c.offset : c.offset+c.size])
+			return send(good.T, patch(good.Proof, c.offset, x))
+		})
+	}
+	for _, c := range b.points {
+		b.run("T7", c.name+" not on the curve", reject, parser, few, func() error {
 			return send(good.T, patch(good.Proof, c.offset, b.point(c.size, false)))
 		})
-		b.run("T7", "point "+c.name+" on the curve, wrong subgroup", reject, parser, few, func() error {
+		b.run("T7", c.name+" on the curve, wrong subgroup", reject, parser, few, func() error {
 			return send(good.T, patch(good.Proof, c.offset, b.point(c.size, true)))
 		})
 	}
@@ -397,6 +418,13 @@ func (b *bench) point(size int, onCurve bool) []byte {
 			return x
 		}
 	}
+}
+
+// plusFieldSize returns a second encoding of the same field element. It always
+// fits, because two times the field size is smaller than 2^256.
+func plusFieldSize(b []byte) []byte {
+	x := new(big.Int).SetBytes(b)
+	return x.Add(x, fr.Modulus()).FillBytes(make([]byte, fr.Bytes))
 }
 
 func (b *bench) bytes(n int) []byte {

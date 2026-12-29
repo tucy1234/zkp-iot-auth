@@ -12,18 +12,22 @@ import (
 
 	"github.com/consensys/gnark/logger"
 
-	"zkpauth/groth16"
 	"zkpauth/session"
+	"zkpauth/systems"
 )
 
 func main() {
 	logger.Disable()
-	data := flag.String("data", "data/gateway", "folder with the verifying key and the registry")
+	system := flag.String("system", systems.Default, systems.Usage)
+	data := flag.String("data", "", "folder with the verifying key and the registry (default data/gateway or data/plonk/gateway)")
 	listen := flag.String("listen", "127.0.0.1:8080", "address of the server")
 	lifetime := flag.Duration("lifetime", 30*time.Second, "how long a nonce stays valid")
 	flag.Parse()
+	if *data == "" {
+		*data = systems.Folder(*system, "gateway")
+	}
 
-	verifier, err := groth16.LoadVerifier(*data)
+	verifier, err := systems.LoadVerifier(*system, *data)
 	check(err)
 	g := session.NewGateway(verifier, *lifetime)
 
@@ -42,7 +46,7 @@ func main() {
 		log.Printf("registered device %q, c = %x...", r.ID, r.C[:min(4, len(r.C))])
 	}
 
-	log.Printf("gateway listens on %s", *listen)
+	log.Printf("gateway listens on %s, proof system %s", *listen, *system)
 	server := &http.Server{Addr: *listen, Handler: g.Handler(), ReadTimeout: 30 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }

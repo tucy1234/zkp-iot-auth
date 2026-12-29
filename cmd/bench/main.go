@@ -1,7 +1,7 @@
-// Command bench measures the costs of the proof system and writes raw records.
+// Command bench measures the costs of the proof systems and writes raw records.
 //
-// Every repetition uses a new secret and a new nonce. In each round, all values
-// of m are measured once in random order. Peak memory is measured in separate
+// Every repetition uses a new secret and a new nonce. In each round, all systems
+// and values of m are measured once in random order. Peak memory is measured in separate
 // processes, one per operation.
 package main
 
@@ -26,38 +26,51 @@ import (
 
 	"github.com/consensys/gnark/logger"
 
-	"zkpauth/groth16"
 	ps "zkpauth/proofsystem"
+	"zkpauth/systems"
 )
 
 // target is one combination of proof system and m.
 type target struct {
+	system   string
 	m        int
 	dir      string
-	prover   *groth16.Prover
-	verifier *groth16.Verifier
+	prover   systems.Prover
+	verifier systems.Verifier
 }
 
 func main() {
 	log.SetFlags(log.Ltime)
 	logger.Disable()
+	systemList := flag.String("system", systems.Default, systems.Usage+", or both with a comma")
 	list := flag.String("m", "1,4,16,64,256,1024", "values of m")
 	reps := flag.Int("reps", 100, "measured repetitions")
 	warmup := flag.Int("warmup", 10, "repetitions before the measurement, not recorded as results")
 	threads := flag.Int("threads", 1, "number of threads")
 	seed := flag.Uint64("seed", 1, "seed for the order")
 	profile := flag.String("profile", "unrestricted", "name of the device profile, only for the records")
-	participants := flag.Int("participants", 1, "participants per ceremony phase; 0 skips the ceremony (trial runs only)")
+	participants := flag.Int("participants", 1, "ceremony participants; 0 skips the ceremony (trial runs only)")
 	memReps := flag.Int("memreps", 5, "separate processes per memory measurement")
-	out := flag.String("out", "results/bench", "folder for the records")
+	out := flag.String("out", "", "folder for the records (default results/bench for groth16, otherwise for example results/bench-plonk)")
 	child := flag.String("child", "", "internal: run one operation for the memory measurement")
 	dir := flag.String("dir", "", "internal: key folder for -child")
 	flag.Parse()
 	runtime.GOMAXPROCS(*threads)
 
 	if *child != "" {
-		runChild(*child, *dir)
+		runChild(*child, *systemList, *dir)
 		return
+	}
+	var names []string
+	for _, s := range strings.Split(*systemList, ",") {
+		names = append(names, strings.TrimSpace(s))
+		check(systems.Check(names[len(names)-1]))
+	}
+	if *out == "" {
+		*out = filepath.Join("results", "bench")
+		if len(names) > 1 || names[0] != systems.Default {
+			*out += "-" + strings.Join(names, "-")
+		}
 	}
 	check(os.MkdirAll(*out, 0o755))
 	var ms []int
@@ -66,7 +79,7 @@ func main() {
 		check(err)
 		ms = append(ms, m)
 	}
-	writeEnvironment(*out, *threads, *reps, *warmup, *participants, *profile, *seed)
+	writeEnvironment(*out, names, *threads, *reps, *warmup, *participants, *profile, *seed)
 
 	// One-time costs. The ceremony is slow, so it may use all cores. Everything
 	// after it uses only the chosen number of threads.
@@ -75,27 +88,24 @@ func main() {
 	setup := newTable(*out, "setup.csv", "system", "m", "setup_threads", "setup", "participants", "constraints",
 		"domain_size", "phase1_ms", "phase2_ms", "proving_key_bytes", "verifying_key_bytes")
 	var targets []*target
-	for _, m := range ms {
-		t := &target{m: m, dir: filepath.Join(*out, "keys", fmt.Sprintf("groth16_m%d", m))}
-		var err error
-		kind, phase1, phase2 := "ceremony", "", ""
-		if *participants > 0 {
-			var r *groth16.SetupReport
-			t.prover, t.verifier, r, err = groth16.Setup(m, *participants, nil)
+	for _, system := range names {
+		for _, m := range ms {
+			k, err := systems.Setup(system, m, *participants, nil)
 			check(err)
-			phase1, phase2 = ms3(r.Phase1), ms3(r.Phase2)
-		} else {
-			kind = "quick"
-			t.prover, t.verifier, err = groth16.QuickSetup(m)
-			check(err)
+			// Phase 2 of Groth16 is a ceremony. For PLONK this column is the
+			// computation of the keys, which has no secret.
+			kind, phase1, phase2 := "quick", "", ""
+			if *participants > 0 {
+				kind, phase1, phase2 = "ceremony", ms3(k.Phases[0].Time), ms3(k.Phases[1].Time)
+			}
+			t := &target{system: system, m: m, prover: k.Prover, verifier: k.Verifier,
+				dir: filepath.Join(*out, "keys", fmt.Sprintf("%s_m%d", system, m))}
+			check(k.Save(filepath.Join(t.dir, "device"), filepath.Join(t.dir, "gateway")))
+			setup.row(system, m, cores, kind, *participants, k.Constraints, k.DomainSize, phase1, phase2,
+				size(k.ProvingKey), size(k.VerifyingKey))
+			log.Printf("%s, m=%d: keys ready, %d constraints", system, m, k.Constraints)
+			targets = append(targets, t)
 		}
-		check(t.prover.Save(t.dir))
-		check(t.verifier.Save(t.dir))
-		pk, vk := size(t.prover.Key), size(t.verifier.Key)
-		n := t.prover.Constraints.GetNbConstraints()
-		setup.row(groth16.Name, m, cores, kind, *participants, n, nextPowerOfTwo(n), phase1, phase2, pk, vk)
-		log.Printf("m=%d: keys ready, %d constraints", m, n)
-		targets = append(targets, t)
 	}
 	setup.close()
 	runtime.GOMAXPROCS(*threads)
@@ -109,7 +119,7 @@ func main() {
 		rng.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
 		for _, t := range targets {
 			r := measure(t)
-			runs.row(groth16.Name, t.m, *threads, *profile, round, round < *warmup, r.witness, r.solve, r.prove, r.serialize,
+			runs.row(t.system, t.m, *threads, *profile, round, round < *warmup, r.witness, r.solve, r.prove, r.serialize,
 				r.parse, r.verify, r.proveCPU, r.verifyCPU, r.proofBytes, r.traffic, r.err)
 		}
 		if (round+1)%10 == 0 {
@@ -125,19 +135,19 @@ func main() {
 	for range *memReps {
 		for _, t := range targets {
 			for _, op := range []string{"load-prover", "prove", "load-verifier", "verify"} {
-				cmd := exec.Command(self, "-child", op, "-dir", t.dir, "-threads", strconv.Itoa(*threads))
+				cmd := exec.Command(self, "-child", op, "-system", t.system, "-dir", t.dir, "-threads", strconv.Itoa(*threads))
 				cmd.Stderr = os.Stderr
 				b, err := cmd.Output()
 				peak, failure := strings.TrimSpace(string(b)), ""
 				if err != nil { // for example, killed because the memory limit was reached
 					peak, failure = "", err.Error()
 				}
-				memory.row(groth16.Name, t.m, *threads, *profile, op, memory.rows, peak, failure)
+				memory.row(t.system, t.m, *threads, *profile, op, memory.rows, peak, failure)
 			}
 		}
 	}
 	memory.close()
-	log.Printf("records written to %s", *out)
+	log.Printf("records written to %s, next: summarize -in %s", *out, filepath.ToSlash(*out))
 }
 
 type result struct {
@@ -203,10 +213,10 @@ func timed(f func() error) (wall, cpu string, err error) {
 
 // runChild performs one operation, so that the peak memory of the process
 // belongs to this operation. The load variants show the share of the keys.
-func runChild(op, dir string) {
+func runChild(op, system, dir string) {
 	switch op {
 	case "load-prover", "prove":
-		p, err := groth16.LoadProver(dir)
+		p, err := systems.LoadProver(system, filepath.Join(dir, "device"))
 		check(err)
 		k, err := p.NewSecret()
 		check(err)
@@ -224,7 +234,7 @@ func runChild(op, dir string) {
 			check(os.WriteFile(filepath.Join(dir, "example.json"), b, 0o644))
 		}
 	case "load-verifier", "verify":
-		v, err := groth16.LoadVerifier(dir)
+		v, err := systems.LoadVerifier(system, filepath.Join(dir, "gateway"))
 		check(err)
 		if op == "verify" {
 			b, err := os.ReadFile(filepath.Join(dir, "example.json"))
@@ -242,7 +252,7 @@ func runChild(op, dir string) {
 	fmt.Println(peakMemory())
 }
 
-func writeEnvironment(out string, threads, reps, warmup, participants int, profile string, seed uint64) {
+func writeEnvironment(out string, names []string, threads, reps, warmup, participants int, profile string, seed uint64) {
 	versions := map[string]string{}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, d := range info.Deps {
@@ -254,7 +264,7 @@ func writeEnvironment(out string, threads, reps, warmup, participants int, profi
 	b, err := json.MarshalIndent(map[string]any{
 		"time": time.Now().UTC().Format(time.RFC3339), "os": runtime.GOOS, "arch": runtime.GOARCH,
 		"cpu": cpuModel(), "logical_cpus": runtime.NumCPU(), "go": runtime.Version(), "libraries": versions,
-		"curve": "BLS12-381", "hash": "Poseidon2, width 2, 8 full and 56 partial rounds",
+		"systems": names, "curve": "BLS12-381", "hash": "Poseidon2, width 2, 8 full and 56 partial rounds",
 		"threads": threads, "profile": profile, "repetitions": reps, "warmup": warmup,
 		"participants": participants, "seed": seed,
 	}, "", "  ")
@@ -276,14 +286,6 @@ func size(k io.WriterTo) int64 {
 	n, err := k.WriteTo(io.Discard)
 	check(err)
 	return n
-}
-
-func nextPowerOfTwo(n int) int {
-	p := 1
-	for p < n {
-		p *= 2
-	}
-	return p
 }
 
 func ms3(d time.Duration) string {
