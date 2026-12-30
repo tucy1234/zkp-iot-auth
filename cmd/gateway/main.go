@@ -19,7 +19,7 @@ import (
 func main() {
 	logger.Disable()
 	system := flag.String("system", systems.Default, systems.Usage)
-	data := flag.String("data", "", "folder with the verifying key and the registry (default data/gateway or data/plonk/gateway)")
+	data := flag.String("data", "", "folder with the verifying key and the registry (default data/gateway, for other systems for example data/plonk/gateway)")
 	listen := flag.String("listen", "127.0.0.1:8080", "address of the server")
 	lifetime := flag.Duration("lifetime", 30*time.Second, "how long a nonce stays valid")
 	flag.Parse()

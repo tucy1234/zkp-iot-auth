@@ -25,6 +25,7 @@ import (
 	"zkpauth/plonk"
 	ps "zkpauth/proofsystem"
 	"zkpauth/session"
+	"zkpauth/stark"
 	"zkpauth/systems"
 )
 
@@ -132,9 +133,12 @@ func main() {
 	flag.Parse()
 	check(systems.Check(*system))
 	var t *target
-	if *system == plonk.Name {
+	switch *system {
+	case plonk.Name:
 		t = plonkTarget()
-	} else {
+	case stark.Name:
+		t = starkTarget()
+	default:
 		t = groth16Target()
 	}
 	if *library {
@@ -253,24 +257,24 @@ func (b *bench) all(n int) {
 
 	// T4: modified public input
 	b.run("T4", "a: t changed in the answer", reject, verifier, few, func() error {
-		return send(random(), good.Proof)
+		return send(b.value(), good.Proof)
 	})
 	ch := must(g.NewChallenge("a"))
 	r := must(d.Answer(ch))
 	st := statement(r, d, ch)
 	check(ps.Check(b.verifier, st, r.Proof)) // the unchanged statement is valid
 	b.run("T4", "b: c changed at the verifier", reject, verifier, few, func() error {
-		return ps.Check(b.verifier, ps.Statement{C: random(), N: st.N, T: st.T}, r.Proof)
+		return ps.Check(b.verifier, ps.Statement{C: b.value(), N: st.N, T: st.T}, r.Proof)
 	})
 	b.run("T4", "b: n changed at the verifier", reject, verifier, few, func() error {
 		return ps.Check(b.verifier, ps.Statement{C: st.C, N: newNonce(), T: st.T}, r.Proof)
 	})
 	b.run("T4", "b: t changed at the verifier", reject, verifier, few, func() error {
-		return ps.Check(b.verifier, ps.Statement{C: st.C, N: st.N, T: random()}, r.Proof)
+		return ps.Check(b.verifier, ps.Statement{C: st.C, N: st.N, T: b.value()}, r.Proof)
 	})
 	// The nonce is missing in the equations here. Groth16 then accepts the proof
-	// for every nonce. PLONK does not, because its challenges and its check of
-	// the public values always contain all of them.
+	// for every nonce. PLONK and the STARK do not, because their challenges
+	// always depend on all public values.
 	expected, by := reject, verifier
 	if b.weakAccept {
 		expected, by = accept, nil
@@ -355,7 +359,7 @@ func (b *bench) all(n int) {
 		return send(good.T, append(bytes.Clone(good.Proof), b.bytes(1+b.rng.IntN(4096))...))
 	})
 	b.run("T7", "random bytes", reject, parser, n, func() error {
-		return send(good.T, b.bytes(b.proofSize))
+		return send(good.T, b.bytes(len(good.Proof)))
 	})
 	for i, offset := range b.lengths {
 		name := "false length field"
@@ -367,16 +371,23 @@ func (b *bench) all(n int) {
 		})
 	}
 	b.run("T7", "t not reduced (t + field size)", reject, parser, 1, func() error {
-		return send(plusFieldSize(good.T), good.Proof)
+		return send(b.notReduced(good.T), good.Proof)
 	})
-	b.run("T7", "coordinate not reduced", reject, parser, 1, func() error {
-		x := fp.Modulus().FillBytes(make([]byte, 48)) // stands for 0
-		x[0] |= 0x80
-		return send(good.T, patch(good.Proof, 0, x))
-	})
+	if b.secondLength != nil {
+		b.run("T7", "length field with a longer encoding", reject, parser, 1, func() error {
+			return send(good.T, b.secondLength(good.Proof))
+		})
+	}
+	if len(b.points) > 0 {
+		b.run("T7", "coordinate not reduced", reject, parser, 1, func() error {
+			x := fp.Modulus().FillBytes(make([]byte, 48)) // stands for 0
+			x[0] |= 0x80
+			return send(good.T, patch(good.Proof, 0, x))
+		})
+	}
 	for _, c := range b.numbers {
 		b.run("T7", c.name+" not reduced", reject, parser, 1, func() error {
-			x := plusFieldSize(good.Proof[c.offset : c.offset+c.size])
+			x := b.notReduced(good.Proof[c.offset : c.offset+c.size])
 			return send(good.T, patch(good.Proof, c.offset, x))
 		})
 	}

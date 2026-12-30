@@ -28,7 +28,7 @@ func main() {
 	flags := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	id := flags.String("id", "sensor-1", "name of the device")
 	system := flags.String("system", systems.Default, systems.Usage)
-	data := flags.String("data", "", "folder with the proving key and the secret (default data/device or data/plonk/device)")
+	data := flags.String("data", "", "folder with the proving key and the secret (default data/device, for other systems for example data/plonk/device)")
 
 	switch os.Args[1] {
 	case "enroll":

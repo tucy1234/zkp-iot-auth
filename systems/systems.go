@@ -16,13 +16,14 @@ import (
 	"zkpauth/groth16"
 	"zkpauth/plonk"
 	ps "zkpauth/proofsystem"
+	"zkpauth/stark"
 )
 
 // Default is used when no system is named.
 const Default = groth16.Name
 
 // Names lists all systems.
-var Names = []string{groth16.Name, plonk.Name}
+var Names = []string{groth16.Name, plonk.Name, stark.Name}
 
 // Usage is the help text of the -system flag.
 var Usage = "proof system: " + strings.Join(Names, " or ")
@@ -51,15 +52,17 @@ type Keys struct {
 	System       string
 	Prover       Prover
 	Verifier     Verifier
-	Constraints  int
+	Constraints  int // for the STARK: equations for each row of its table
+	Columns      int // only for the STARK: columns of its table
 	DomainSize   uint64
-	ProvingKey   io.WriterTo
-	VerifyingKey io.WriterTo
-	Phases       []Phase // empty after a quick setup
-	Report       any     // empty after a quick setup
+	ProvingKey   io.WriterTo // nil for the STARK, which has no keys
+	VerifyingKey io.WriterTo // nil for the STARK
+	Phases       []Phase     // empty after a quick setup and for the STARK
+	Report       any         // empty after a quick setup
 }
 
-// Setup runs the ceremony. With 0 participants it uses the one-step setup.
+// Setup runs the ceremony. With 0 participants it uses the one-step setup. The
+// STARK has no ceremony, because its parameters contain no secret.
 func Setup(system string, m, participants int, save func(name string, data io.WriterTo) error) (*Keys, error) {
 	k := &Keys{System: system}
 	switch system {
@@ -104,6 +107,18 @@ func Setup(system string, m, participants int, save func(name string, data io.Wr
 		k.Constraints = p.Constraints.GetNbConstraints()
 		// PLONK also needs one row for each public value.
 		k.DomainSize = powerOfTwo(k.Constraints + p.Constraints.GetNbPublicVariables())
+	case stark.Name:
+		p, v, err := stark.New(m)
+		if err != nil {
+			return nil, err
+		}
+		rows, columns, constraints, err := stark.Size(m)
+		if err != nil {
+			return nil, err
+		}
+		k.Prover, k.Verifier = p, v
+		k.Constraints, k.Columns, k.DomainSize = constraints, columns, uint64(rows)
+		k.Report = map[string]int{"Rows": rows, "Columns": columns, "Constraints": constraints}
 	default:
 		return nil, unknown(system)
 	}
@@ -113,7 +128,7 @@ func Setup(system string, m, participants int, save func(name string, data io.Wr
 // Save writes the proving key for the device and the verifying key for the
 // gateway. Both folders also record the name of the system.
 func (k *Keys) Save(device, gateway string) error {
-	if err := k.Verifier.Save(gateway); err != nil {
+	if err := os.MkdirAll(gateway, 0o755); err != nil {
 		return err
 	}
 	b, err := json.Marshal(map[string]string{"system": k.System})
@@ -123,7 +138,11 @@ func (k *Keys) Save(device, gateway string) error {
 	if err := os.WriteFile(filepath.Join(gateway, parameters), b, 0o644); err != nil {
 		return err
 	}
-	return k.Prover.Save(device) // last, because it writes its own parameters
+	// After that, because the STARK adds m to this file.
+	if err := k.Verifier.Save(gateway); err != nil {
+		return err
+	}
+	return k.Prover.Save(device)
 }
 
 // LoadProver reads the files of the device.
@@ -131,8 +150,11 @@ func LoadProver(system, dir string) (Prover, error) {
 	if err := expect(system, dir); err != nil {
 		return nil, err
 	}
-	if system == plonk.Name {
+	switch system {
+	case plonk.Name:
 		return plonk.LoadProver(dir)
+	case stark.Name:
+		return stark.LoadProver(dir)
 	}
 	return groth16.LoadProver(dir)
 }
@@ -142,14 +164,17 @@ func LoadVerifier(system, dir string) (Verifier, error) {
 	if err := expect(system, dir); err != nil {
 		return nil, err
 	}
-	if system == plonk.Name {
+	switch system {
+	case plonk.Name:
 		return plonk.LoadVerifier(dir)
+	case stark.Name:
+		return stark.LoadVerifier(dir)
 	}
 	return groth16.LoadVerifier(dir)
 }
 
-// Folder is the default place of the keys. PLONK has its own folder, so that
-// both systems can be used without deleting anything.
+// Folder is the default place of the keys. PLONK and the STARK have
+// their own folders, so that all systems can be used without deleting anything.
 func Folder(system, name string) string {
 	if system == Default {
 		return filepath.Join("data", name)

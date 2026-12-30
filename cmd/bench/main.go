@@ -27,6 +27,7 @@ import (
 	"github.com/consensys/gnark/logger"
 
 	ps "zkpauth/proofsystem"
+	"zkpauth/stark"
 	"zkpauth/systems"
 )
 
@@ -42,7 +43,7 @@ type target struct {
 func main() {
 	log.SetFlags(log.Ltime)
 	logger.Disable()
-	systemList := flag.String("system", systems.Default, systems.Usage+", or both with a comma")
+	systemList := flag.String("system", systems.Default, systems.Usage+", or several with commas")
 	list := flag.String("m", "1,4,16,64,256,1024", "values of m")
 	reps := flag.Int("reps", 100, "measured repetitions")
 	warmup := flag.Int("warmup", 10, "repetitions before the measurement, not recorded as results")
@@ -56,6 +57,9 @@ func main() {
 	dir := flag.String("dir", "", "internal: key folder for -child")
 	flag.Parse()
 	runtime.GOMAXPROCS(*threads)
+	if *threads > 1 && strings.Contains(*systemList, stark.Name) {
+		log.Fatal("the STARK always uses one thread, so -threads must be 1 for a fair comparison")
+	}
 
 	if *child != "" {
 		runChild(*child, *systemList, *dir)
@@ -86,22 +90,26 @@ func main() {
 	cores := runtime.NumCPU()
 	runtime.GOMAXPROCS(cores)
 	setup := newTable(*out, "setup.csv", "system", "m", "setup_threads", "setup", "participants", "constraints",
-		"domain_size", "phase1_ms", "phase2_ms", "proving_key_bytes", "verifying_key_bytes")
+		"domain_size", "table_columns", "phase1_ms", "phase2_ms", "proving_key_bytes", "verifying_key_bytes")
 	var targets []*target
 	for _, system := range names {
 		for _, m := range ms {
 			k, err := systems.Setup(system, m, *participants, nil)
 			check(err)
+			// The STARK has no keys and no phases, only a table.
 			// Phase 2 of Groth16 is a ceremony. For PLONK this column is the
 			// computation of the keys, which has no secret.
 			kind, phase1, phase2 := "quick", "", ""
-			if *participants > 0 {
+			columns, people := "", *participants
+			if k.Columns > 0 {
+				kind, columns, people = "none", strconv.Itoa(k.Columns), 0
+			} else if *participants > 0 {
 				kind, phase1, phase2 = "ceremony", ms3(k.Phases[0].Time), ms3(k.Phases[1].Time)
 			}
 			t := &target{system: system, m: m, prover: k.Prover, verifier: k.Verifier,
 				dir: filepath.Join(*out, "keys", fmt.Sprintf("%s_m%d", system, m))}
 			check(k.Save(filepath.Join(t.dir, "device"), filepath.Join(t.dir, "gateway")))
-			setup.row(system, m, cores, kind, *participants, k.Constraints, k.DomainSize, phase1, phase2,
+			setup.row(system, m, cores, kind, people, k.Constraints, k.DomainSize, columns, phase1, phase2,
 				size(k.ProvingKey), size(k.VerifyingKey))
 			log.Printf("%s, m=%d: keys ready, %d constraints", system, m, k.Constraints)
 			targets = append(targets, t)
@@ -265,6 +273,7 @@ func writeEnvironment(out string, names []string, threads, reps, warmup, partici
 		"time": time.Now().UTC().Format(time.RFC3339), "os": runtime.GOOS, "arch": runtime.GOARCH,
 		"cpu": cpuModel(), "logical_cpus": runtime.NumCPU(), "go": runtime.Version(), "libraries": versions,
 		"systems": names, "curve": "BLS12-381", "hash": "Poseidon2, width 2, 8 full and 56 partial rounds",
+		"stark":   "field KoalaBear, Poseidon2 width 24 with 8 full and 23 partial rounds, FRI settings in stark/rust/src/proof.rs",
 		"threads": threads, "profile": profile, "repetitions": reps, "warmup": warmup,
 		"participants": participants, "seed": seed,
 	}, "", "  ")
@@ -283,6 +292,9 @@ func cpuModel() string {
 }
 
 func size(k io.WriterTo) int64 {
+	if k == nil {
+		return 0
+	}
 	n, err := k.WriteTo(io.Discard)
 	check(err)
 	return n

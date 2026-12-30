@@ -21,7 +21,11 @@ func Run(system string) {
 	keys, err := systems.Setup(system, 1, 0, nil)
 	check(err)
 	prover, verifier := keys.Prover, keys.Verifier
-	fmt.Printf("   constraints: %d\n\n", keys.Constraints)
+	if keys.Columns > 0 {
+		fmt.Printf("   no keys; table with %d rows and %d columns\n\n", keys.DomainSize, keys.Columns)
+	} else {
+		fmt.Printf("   constraints: %d\n\n", keys.Constraints)
+	}
 
 	fmt.Println("2) REGISTRATION (once per device)")
 	k, err := prover.NewSecret() // stays on the device

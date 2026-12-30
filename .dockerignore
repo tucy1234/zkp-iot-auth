@@ -1,3 +1,4 @@
 data
 results
 *.zip
+stark/rust/target

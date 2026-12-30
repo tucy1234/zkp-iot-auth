@@ -2,8 +2,9 @@
 # Start:  docker compose up --build    (stop with Ctrl+C when the device is done)
 # Remove: docker compose down -v       (needed before the next start)
 #
-# This uses Groth16. For PLONK, only the start command is different:
+# This uses Groth16. For the others, only the start command is different:
 #         docker compose --env-file plonk.env up --build
+#         docker compose --env-file stark.env up --build
 
 services:
   setup: # runs once: ceremony and keys

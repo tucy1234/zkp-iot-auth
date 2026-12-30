@@ -18,10 +18,10 @@ import (
 // target holds what differs between the proof systems. The tests themselves
 // are the same for all of them.
 type target struct {
-	system    string
-	prover    ps.Prover
-	verifier  ps.Verifier
-	proofSize int
+	system   string
+	prover   ps.Prover
+	verifier ps.Verifier
+	value    func() []byte // a random valid value for c or t
 
 	// T2: proves without checking the witness. c is the victim's value.
 	forge func(secret, c, nonce []byte) (t, proof []byte)
@@ -37,6 +37,10 @@ type target struct {
 	lengths []int
 	points  []field
 	numbers []field
+	// T7: the same number in a second, not allowed encoding.
+	notReduced func(value []byte) []byte
+	// T7: a second encoding of a length field, nil if there is none.
+	secondLength func(proof []byte) []byte
 	// The library's own parser, without the checks of this project.
 	library func(proof []byte) error
 }
@@ -50,7 +54,7 @@ func groth16Target() *target {
 	p, v, err := groth16.QuickSetup(1)
 	check(err)
 	return &target{
-		system: groth16.Name, prover: p, verifier: v, proofSize: groth16.ProofSize,
+		system: groth16.Name, prover: p, verifier: v, value: random, notReduced: plusFieldSize,
 		forge: func(secret, c, nonce []byte) (t, proof []byte) {
 			s, w := must2(p.Witness(secret, must(p.Commit(secret)), nonce))
 			victim := element(c)
@@ -77,7 +81,7 @@ func plonkTarget() *target {
 	p, v, err := plonk.QuickSetup(1)
 	check(err)
 	t := &target{
-		system: plonk.Name, prover: p, verifier: v, proofSize: plonk.ProofSize,
+		system: plonk.Name, prover: p, verifier: v, value: random, notReduced: plusFieldSize,
 		forge: func(secret, c, nonce []byte) (t, proof []byte) {
 			s, w := must2(p.Witness(secret, c, nonce))
 			return s.T, must(plonk.Encode(must(attack.ProvePlonkWithoutCheck(p, w))))

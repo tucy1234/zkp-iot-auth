@@ -8,9 +8,10 @@ import (
 	"github.com/consensys/gnark/logger"
 
 	ps "zkpauth/proofsystem"
+	"zkpauth/stark"
 )
 
-// Both systems must work through the same calls, and keys of one system must
+// All systems must work through the same calls, and keys of one system must
 // not be loaded as keys of the other.
 func TestSaveAndLoad(t *testing.T) {
 	logger.Disable()
@@ -21,6 +22,9 @@ func TestSaveAndLoad(t *testing.T) {
 		}
 	}
 	for i, name := range Names {
+		if name == stark.Name && !stark.Available {
+			continue
+		}
 		dir := t.TempDir()
 		device, gateway := filepath.Join(dir, "device"), filepath.Join(dir, "gateway")
 		k, err := Setup(name, 1, 0, nil)
@@ -40,7 +44,7 @@ func TestSaveAndLoad(t *testing.T) {
 		check(err)
 		check(ps.Check(v, ps.Statement{C: c, N: n, T: a.T}, a.Proof))
 
-		other := Names[1-i]
+		other := Names[(i+1)%len(Names)]
 		if _, err := LoadProver(other, device); err == nil || !strings.Contains(err.Error(), "-system "+name) {
 			t.Fatalf("the %s keys were loaded as %s: %v", name, other, err)
 		}

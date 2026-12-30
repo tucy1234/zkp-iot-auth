@@ -20,9 +20,9 @@ func main() {
 	system := flag.String("system", systems.Default, systems.Usage)
 	m := flag.Int("m", 1, "length of the hash chain (1 = normal statement)")
 	participants := flag.Int("participants", 2, "participants in the ceremony")
-	device := flag.String("device", "", "folder of the device (proving key) (default data/device or data/plonk/device)")
-	gateway := flag.String("gateway", "", "folder of the gateway (verifying key) (default data/gateway or data/plonk/gateway)")
-	transcript := flag.String("transcript", "", "folder for the record of the ceremony (default data/ceremony or data/plonk/ceremony)")
+	device := flag.String("device", "", "folder of the device (proving key) (default data/device, for other systems for example data/plonk/device)")
+	gateway := flag.String("gateway", "", "folder of the gateway (verifying key) (default data/gateway, for other systems for example data/plonk/gateway)")
+	transcript := flag.String("transcript", "", "folder for the record of the ceremony (default data/ceremony, for other systems for example data/plonk/ceremony)")
 	flag.Parse()
 	check(systems.Check(*system))
 	for name, folder := range map[string]*string{"device": device, "gateway": gateway, "ceremony": transcript} {
@@ -51,6 +51,11 @@ func main() {
 	b, err := json.MarshalIndent(keys.Report, "", "  ")
 	check(err)
 	check(os.WriteFile(filepath.Join(*transcript, "report.json"), b, 0o644))
+	if keys.ProvingKey == nil {
+		log.Printf("%s needs no ceremony and has no keys: table with %d rows and %d columns", *system, keys.DomainSize, keys.Columns)
+		log.Printf("settings of the device in %s, of the gateway in %s", *device, *gateway)
+		return
+	}
 	log.Printf("%s setup finished: %d participants, %d constraints", *system, *participants, keys.Constraints)
 	for _, p := range keys.Phases {
 		log.Printf("%-23s %v", p.Name+":", p.Time)
