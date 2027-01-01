@@ -168,6 +168,19 @@ One system alone works too, for example `-system stark` with the records in
 For the limited device, add `--cpus 0.5 --memory 256m` after `--rm`, and add
 `-profile limited -out results/bench-limited` after `/bin/bench`.
 
+To repeat the complete measurement with one command (about 2 to 2.5 hours, new folder
+`results/fair`, can be started again after an interruption):
+
+    powershell -ExecutionPolicy Bypass -File scripts\remeasure.ps1
+
+- The Dockerfile compiles the STARK for the processor of the machine that builds the image
+  (`RUST_CPU=native`), because Plonky3 uses fast instructions such as AVX2 only if they are
+  switched on at build time. gnark finds them by itself. Measurements made before this setting
+  existed show the STARK slower than it is. `--build-arg RUST_CPU=x86-64` gives the old build.
+- `-keys` uses the keys of an earlier run instead of a new setup, like a device that gets its
+  keys in advance. `GOMEMLIMIT` limits the memory of the Go garbage collector.
+- With half a processor core, wall times jump because Docker pauses the program. Report
+  `prove_cpu_ms` next to `prove_ms`.
 - The default is 100 repetitions after 10 warm-up rounds, one thread, one ceremony participant.
 - Large `m` needs much time and memory. In trial runs on 4 cores, the Groth16 ceremony with one
   participant took about 40 seconds for `m = 16` and 2.6 minutes for `m = 64`. Expect

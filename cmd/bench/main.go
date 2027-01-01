@@ -31,6 +31,10 @@ import (
 	"zkpauth/systems"
 )
 
+// rustCPU is the processor for which the STARK library was compiled. The
+// Dockerfile sets it, so that the records show it.
+var rustCPU = "unknown"
+
 // target is one combination of proof system and m.
 type target struct {
 	system   string
@@ -53,6 +57,7 @@ func main() {
 	participants := flag.Int("participants", 1, "ceremony participants; 0 skips the ceremony (trial runs only)")
 	memReps := flag.Int("memreps", 5, "separate processes per memory measurement")
 	out := flag.String("out", "", "folder for the records (default results/bench for groth16, otherwise for example results/bench-plonk)")
+	keys := flag.String("keys", "", "folder with the keys of an earlier run (its keys folder); skips the setup, like a device that gets its keys in advance")
 	child := flag.String("child", "", "internal: run one operation for the memory measurement")
 	dir := flag.String("dir", "", "internal: key folder for -child")
 	flag.Parse()
@@ -94,6 +99,17 @@ func main() {
 	var targets []*target
 	for _, system := range names {
 		for _, m := range ms {
+			if *keys != "" {
+				t := &target{system: system, m: m, dir: filepath.Join(*keys, fmt.Sprintf("%s_m%d", system, m))}
+				var err error
+				t.prover, err = systems.LoadProver(system, filepath.Join(t.dir, "device"))
+				check(err)
+				t.verifier, err = systems.LoadVerifier(system, filepath.Join(t.dir, "gateway"))
+				check(err)
+				log.Printf("%s, m=%d: keys loaded", system, m)
+				targets = append(targets, t)
+				continue
+			}
 			k, err := systems.Setup(system, m, *participants, nil)
 			check(err)
 			// The STARK has no keys and no phases, only a table.
@@ -136,7 +152,12 @@ func main() {
 	}
 	runs.close()
 
-	// Peak memory.
+	// Peak memory. This process must not hold the keys meanwhile, because on the
+	// limited device it shares the memory with the measured processes.
+	for _, t := range targets {
+		t.prover, t.verifier = nil, nil
+	}
+	debug.FreeOSMemory()
 	memory := newTable(*out, "memory.csv", "system", "m", "threads", "profile", "operation", "run", "peak_kb", "error")
 	self, err := os.Executable()
 	check(err)
@@ -273,7 +294,8 @@ func writeEnvironment(out string, names []string, threads, reps, warmup, partici
 		"time": time.Now().UTC().Format(time.RFC3339), "os": runtime.GOOS, "arch": runtime.GOARCH,
 		"cpu": cpuModel(), "logical_cpus": runtime.NumCPU(), "go": runtime.Version(), "libraries": versions,
 		"systems": names, "curve": "BLS12-381", "hash": "Poseidon2, width 2, 8 full and 56 partial rounds",
-		"stark":   "field KoalaBear, Poseidon2 width 24 with 8 full and 23 partial rounds, FRI settings in stark/rust/src/proof.rs",
+		"stark":           "field KoalaBear, Poseidon2 width 24 with 8 full and 23 partial rounds, FRI settings in stark/rust/src/proof.rs",
+		"go_memory_limit": os.Getenv("GOMEMLIMIT"), "stark_target_cpu": rustCPU,
 		"threads": threads, "profile": profile, "repetitions": reps, "warmup": warmup,
 		"participants": participants, "seed": seed,
 	}, "", "  ")
